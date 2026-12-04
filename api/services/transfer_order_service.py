@@ -1,0 +1,347 @@
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Iterable, Optional
+
+
+TO_NUMBER_PREFIX = "TO-"
+
+
+def generate_to_number(now: Optional[datetime] = None) -> str:
+    now = now or datetime.now()
+    return (
+        f"{TO_NUMBER_PREFIX}"
+        f"{now.strftime('%Y%m%d%H%M%S')}"
+        f"{now.microsecond // 1000:03d}"
+    )
+
+
+TO_STATUS_OPEN              = "OPEN"
+TO_STATUS_PARTIALLY_PICKED  = "PARTIALLY_PICKED"
+TO_STATUS_AWAITING_APPROVAL = "AWAITING_APPROVAL"
+TO_STATUS_APPROVED          = "APPROVED"
+TO_STATUS_CLOSED            = "CLOSED"
+TO_STATUS_CANCELLED         = "CANCELLED"
+
+_HEADER_TRANSITIONS = {
+    TO_STATUS_OPEN: {TO_STATUS_PARTIALLY_PICKED, TO_STATUS_CANCELLED},
+    TO_STATUS_PARTIALLY_PICKED: {
+        TO_STATUS_PARTIALLY_PICKED,
+        TO_STATUS_AWAITING_APPROVAL,
+        TO_STATUS_CANCELLED,
+    },
+    TO_STATUS_AWAITING_APPROVAL: {TO_STATUS_APPROVED, TO_STATUS_PARTIALLY_PICKED},
+    TO_STATUS_APPROVED: {TO_STATUS_CLOSED, TO_STATUS_PARTIALLY_PICKED},
+    TO_STATUS_CLOSED: set(),
+    TO_STATUS_CANCELLED: set(),
+}
+
+TO_LINE_PENDING           = "PENDING"
+TO_LINE_PARTIALLY_PICKED  = "PARTIALLY_PICKED"
+TO_LINE_PICKED            = "PICKED"
+TO_LINE_APPROVED          = "APPROVED"
+TO_LINE_SHORT_CLOSED      = "SHORT_CLOSED"
+
+_LINE_TRANSITIONS = {
+    TO_LINE_PENDING: {TO_LINE_PARTIALLY_PICKED, TO_LINE_SHORT_CLOSED},
+    TO_LINE_PARTIALLY_PICKED: {
+        TO_LINE_PARTIALLY_PICKED,
+        TO_LINE_PICKED,
+        TO_LINE_SHORT_CLOSED,
+    },
+    TO_LINE_PICKED: {TO_LINE_APPROVED, TO_LINE_SHORT_CLOSED},
+    TO_LINE_APPROVED: set(),
+    TO_LINE_SHORT_CLOSED: set(),
+}
+
+TO_APPROVAL_PENDING  = "PENDING"
+TO_APPROVAL_APPROVED = "APPROVED"
+TO_APPROVAL_REJECTED = "REJECTED"
+
+_APPROVAL_TRANSITIONS = {
+    TO_APPROVAL_PENDING: {TO_APPROVAL_APPROVED, TO_APPROVAL_REJECTED},
+    TO_APPROVAL_APPROVED: set(),
+    TO_APPROVAL_REJECTED: set(),
+}
+
+
+def _validate_transition(machine: dict, current: str, target: str) -> None:
+    if current not in machine:
+        raise ValueError(f"unknown current state: {current!r}")
+    allowed = machine[current]
+    if target not in allowed:
+        raise ValueError(
+            f"invalid transition {current!r} -> {target!r}; allowed: "
+            f"{sorted(allowed)}"
+        )
+
+
+def validate_header_transition(current: str, target: str) -> None:
+    _validate_transition(_HEADER_TRANSITIONS, current, target)
+
+
+def validate_line_transition(current: str, target: str) -> None:
+    _validate_transition(_LINE_TRANSITIONS, current, target)
+
+
+def validate_approval_transition(current: str, target: str) -> None:
+    _validate_transition(_APPROVAL_TRANSITIONS, current, target)
+
+
+def is_header_closeable(line_states: Iterable[tuple]) -> bool:
+    for state, approved_qty, picked_qty in line_states:
+        if state == TO_LINE_SHORT_CLOSED:
+            continue
+        if state == TO_LINE_APPROVED and approved_qty == picked_qty:
+            continue
+        return False
+    return True
+
+
+class OverPickAttempt(Exception):
+    pass
+
+
+def update_transfer_order_line_picked(db, to_line_id: int, delta: int) -> dict:
+    if delta <= 0:
+        raise ValueError(f"delta must be > 0, got {delta!r}")
+    from sqlalchemy import text
+
+    row = db.execute(
+        text(
+            """
+            UPDATE transfer_order_lines
+               SET picked_qty = picked_qty + :delta,
+                   status = CASE
+                       WHEN picked_qty + :delta = committed_qty
+                            THEN :picked_state
+                       ELSE :partial_state
+                   END
+             WHERE to_line_id = :lid
+               AND picked_qty + :delta <= committed_qty
+               AND status IN (:pending, :partial_state)
+             RETURNING picked_qty, committed_qty, status
+            """
+        ),
+        {
+            "delta": delta,
+            "lid": to_line_id,
+            "picked_state": TO_LINE_PICKED,
+            "partial_state": TO_LINE_PARTIALLY_PICKED,
+            "pending": TO_LINE_PENDING,
+        },
+    ).fetchone()
+    if row is None:
+        raise OverPickAttempt(
+            f"transfer_order_lines.to_line_id={to_line_id}: pick of "
+            f"+{delta} would exceed committed_qty or line is in a "
+            f"non-pickable state"
+        )
+    return {
+        "picked_qty": row.picked_qty,
+        "committed_qty": row.committed_qty,
+        "status": row.status,
+    }
+
+
+def maybe_promote_header_to_awaiting_approval(db, to_id: int) -> bool:
+    from sqlalchemy import text
+
+    counts = db.execute(
+        text(
+            """
+            SELECT
+              COUNT(*) FILTER (WHERE status IN (:pending, :partial)) AS open,
+              COUNT(*) FILTER (WHERE status = :picked) AS picked_full,
+              COUNT(*) AS total
+              FROM transfer_order_lines
+             WHERE to_id = :tid
+            """
+        ),
+        {
+            "tid": to_id,
+            "pending": TO_LINE_PENDING,
+            "partial": TO_LINE_PARTIALLY_PICKED,
+            "picked": TO_LINE_PICKED,
+        },
+    ).fetchone()
+    if counts.total == 0 or counts.open > 0 or counts.picked_full == 0:
+        return False
+    header_row = db.execute(
+        text(
+            "SELECT status FROM transfer_orders WHERE to_id = :tid FOR UPDATE"
+        ),
+        {"tid": to_id},
+    ).fetchone()
+    if header_row is None or header_row.status == TO_STATUS_AWAITING_APPROVAL:
+        return False
+    if header_row.status not in (TO_STATUS_OPEN, TO_STATUS_PARTIALLY_PICKED):
+        return False
+    db.execute(
+        text(
+            "UPDATE transfer_orders "
+            "   SET status = :st, updated_at = NOW() "
+            " WHERE to_id = :tid"
+        ),
+        {"st": TO_STATUS_AWAITING_APPROVAL, "tid": to_id},
+    )
+    return True
+
+
+def maybe_promote_header_to_partially_picked(db, to_id: int) -> bool:
+    from sqlalchemy import text
+
+    row = db.execute(
+        text(
+            "UPDATE transfer_orders "
+            "   SET status = :new_st, updated_at = NOW() "
+            " WHERE to_id = :tid AND status = :open "
+            " RETURNING status"
+        ),
+        {
+            "tid": to_id,
+            "new_st": TO_STATUS_PARTIALLY_PICKED,
+            "open": TO_STATUS_OPEN,
+        },
+    ).fetchone()
+    return row is not None
+
+
+def submit_picks(db, to_id: int, username: str) -> dict:
+    import json
+    import uuid
+
+    from sqlalchemy import text
+
+    from constants import ACTION_TO_SUBMITTED
+    from services.audit_service import write_audit_log
+
+    header = db.execute(
+        text(
+            "SELECT to_id, to_number, status, source_warehouse_id "
+            "  FROM transfer_orders WHERE to_id = :tid FOR UPDATE"
+        ),
+        {"tid": to_id},
+    ).fetchone()
+    if not header:
+        return {"ok": False, "reason": "not_found"}
+    if header.status not in (
+        TO_STATUS_PARTIALLY_PICKED, TO_STATUS_AWAITING_APPROVAL,
+    ):
+        return {
+            "ok": False,
+            "reason": "invalid_status",
+            "current_status": header.status,
+        }
+
+    lines = db.execute(
+        text(
+            """
+            SELECT to_line_id, item_id, picked_qty, approved_qty,
+                   committed_qty, status
+              FROM transfer_order_lines
+             WHERE to_id = :tid AND picked_qty > approved_qty
+             ORDER BY line_number
+            """
+        ),
+        {"tid": to_id},
+    ).fetchall()
+    if not lines:
+        return {"ok": False, "reason": "nothing_picked"}
+
+    snapshot_lines = [
+        {
+            "to_line_id": line.to_line_id,
+            "item_id": line.item_id,
+            "picked_in_snapshot": line.picked_qty - line.approved_qty,
+        }
+        for line in lines
+    ]
+    approval_row = db.execute(
+        text(
+            """
+            INSERT INTO transfer_order_approvals
+                (to_id, submitted_by, lines_snapshot, external_id)
+            VALUES (:tid, :sub, CAST(:snap AS JSONB), :ext)
+            RETURNING to_approval_id
+            """
+        ),
+        {
+            "tid": to_id,
+            "sub": username,
+            "snap": json.dumps({"lines": snapshot_lines}),
+            "ext": str(uuid.uuid4()),
+        },
+    ).fetchone()
+    approval_id = approval_row.to_approval_id
+
+    open_lines = db.execute(
+        text(
+            "SELECT COUNT(*) FROM transfer_order_lines "
+            " WHERE to_id = :tid "
+            "   AND status IN (:pending, :partial)"
+        ),
+        {
+            "tid": to_id,
+            "pending": TO_LINE_PENDING,
+            "partial": TO_LINE_PARTIALLY_PICKED,
+        },
+    ).scalar()
+    new_status = (
+        TO_STATUS_AWAITING_APPROVAL if open_lines == 0
+        else TO_STATUS_PARTIALLY_PICKED
+    )
+    if header.status != new_status:
+        db.execute(
+            text(
+                "UPDATE transfer_orders SET status = :st, updated_at = NOW() "
+                " WHERE to_id = :tid"
+            ),
+            {"st": new_status, "tid": to_id},
+        )
+
+    write_audit_log(
+        db,
+        action_type=ACTION_TO_SUBMITTED,
+        entity_type="TO",
+        entity_id=to_id,
+        user_id=username,
+        warehouse_id=header.source_warehouse_id,
+        details={
+            "to_number": header.to_number,
+            "to_approval_id": approval_id,
+            "line_count": len(snapshot_lines),
+        },
+    )
+    return {
+        "ok": True,
+        "to_approval_id": approval_id,
+        "to_status": new_status,
+        "line_count": len(snapshot_lines),
+    }
+
+
+def evaluate_to_closure(db, to_id: int) -> bool:
+    from sqlalchemy import text
+
+    line_states = db.execute(
+        text(
+            "SELECT status, approved_qty, picked_qty "
+            "  FROM transfer_order_lines WHERE to_id = :tid"
+        ),
+        {"tid": to_id},
+    ).fetchall()
+    if not line_states:
+        return False
+    if not is_header_closeable(
+        [(r.status, r.approved_qty, r.picked_qty) for r in line_states],
+    ):
+        return False
+    pending = db.execute(
+        text(
+            "SELECT COUNT(*) FROM transfer_order_approvals "
+            " WHERE to_id = :tid AND status = 'PENDING'"
+        ),
+        {"tid": to_id},
+    ).scalar()
+    return pending == 0

@@ -1,0 +1,241 @@
+services:
+  db:
+    image: postgres:16
+    container_name: sea-db
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-sea}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sea}
+      POSTGRES_DB: ${POSTGRES_DB:-sea}
+      SKIP_SEED: ${SKIP_SEED:-true}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/create-test-db.sql:/docker-entrypoint-initdb.d/00-create-test-db.sql
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql
+      - ./db/seed-apartment-lab.sql:/seed-data/seed-apartment-lab.sql
+      - ./db/seed-sea.sql:/seed-data/seed-sea.sql
+      - ./db/seed.sh:/docker-entrypoint-initdb.d/02-seed.sh
+      - ./db/schema.sql:/seed-data/schema-for-test-db.sql
+      - ./db/load-schema-into-test-db.sh:/docker-entrypoint-initdb.d/03-load-schema-into-test-db.sh
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sea"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build:
+      context: .
+      dockerfile: ./api/Dockerfile
+    container_name: sea-api
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-sea}:${POSTGRES_PASSWORD:-sea}@db:5432/${POSTGRES_DB:-sea}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env -- see .env.example}
+      FLASK_ENV: ${FLASK_ENV:-production}
+      FLASK_PORT: 5000
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+      API_BIND_HOST: ${API_BIND_HOST:-127.0.0.1}
+      CORS_ORIGINS: "http://localhost:3000,http://localhost:5000,http://localhost:8080,http://localhost:8081"
+      SEA_ENCRYPTION_KEY: ${SEA_ENCRYPTION_KEY:?Set SEA_ENCRYPTION_KEY in .env -- see .env.example}
+      SEA_TOKEN_PEPPER: ${SEA_TOKEN_PEPPER:?Set SEA_TOKEN_PEPPER in .env -- see .env.example}
+      SEA_PUBSUB_HMAC_KEY: ${SEA_PUBSUB_HMAC_KEY:?Set SEA_PUBSUB_HMAC_KEY in .env -- see .env.example}
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env -- see .env.example}@redis:6379/0
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env -- see .env.example}@redis:6379/0
+      REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env -- see .env.example}@redis:6379/0
+      SEA_SMTP_HOST: ${SEA_SMTP_HOST:-}
+      SEA_SMTP_PORT: ${SEA_SMTP_PORT:-587}
+      SEA_SMTP_USER: ${SEA_SMTP_USER:-}
+      SEA_SMTP_PASSWORD: ${SEA_SMTP_PASSWORD:-}
+      SEA_SMTP_FROM: ${SEA_SMTP_FROM:-sea@sea.local}
+      SEA_SMTP_SECURITY: ${SEA_SMTP_SECURITY:-starttls}
+      SEA_PUSH: ${SEA_PUSH:-}
+      SEA_WEB_IDLE_MINUTES: ${SEA_WEB_IDLE_MINUTES:-15}
+      SEA_LOGIN_RATE_LIMIT: ${SEA_LOGIN_RATE_LIMIT:-60 per minute}
+      SEA_IDENTITY_PROVIDER: ${SEA_IDENTITY_PROVIDER:-local}
+      SEA_OT_SOURCE: ${SEA_OT_SOURCE:-base}
+      SEA_COMPANY_TIMEZONE: ${SEA_COMPANY_TIMEZONE:-America/Sao_Paulo}
+      SEA_SAP_BASE_URL: ${SEA_SAP_BASE_URL:-}
+      SEA_SAP_AUTH: ${SEA_SAP_AUTH:-apikey}
+      SEA_SAP_API_KEY: ${SEA_SAP_API_KEY:-}
+      SEA_SAP_USER: ${SEA_SAP_USER:-}
+      SEA_SAP_PASSWORD: ${SEA_SAP_PASSWORD:-}
+      SEA_SAP_OAUTH_TOKEN_URL: ${SEA_SAP_OAUTH_TOKEN_URL:-}
+      SEA_SAP_CLIENT_ID: ${SEA_SAP_CLIENT_ID:-}
+      SEA_SAP_CLIENT_SECRET: ${SEA_SAP_CLIENT_SECRET:-}
+      SEA_SAP_CLIENT: ${SEA_SAP_CLIENT:-}
+      SEA_SAP_TIMEOUT: ${SEA_SAP_TIMEOUT:-20}
+      SEA_SAP_CA_BUNDLE: ${SEA_SAP_CA_BUNDLE:-}
+      SEA_AD_URL: ${SEA_AD_URL:-}
+      SEA_AD_STARTTLS: ${SEA_AD_STARTTLS:-false}
+      SEA_AD_DOMAIN: ${SEA_AD_DOMAIN:-}
+      SEA_AD_BASE_DN: ${SEA_AD_BASE_DN:-}
+      SEA_AD_GROUP_DN: ${SEA_AD_GROUP_DN:-}
+      SEA_AD_CA_BUNDLE: ${SEA_AD_CA_BUNDLE:-}
+      SEA_AD_TIMEOUT: ${SEA_AD_TIMEOUT:-10}
+    ports:
+      - "${API_BIND_HOST:-127.0.0.1}:5000:5000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./api:/app
+      - ./db:/db
+
+  redis:
+    image: redis:7-alpine
+    container_name: sea-redis
+    restart: unless-stopped
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env -- see .env.example}"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env -- see .env.example}
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  snapshot-keeper:
+    profiles: ["integracoes"]
+    build:
+      context: .
+      dockerfile: ./api/Dockerfile
+    container_name: sea-snapshot-keeper
+    command: python -m services.snapshot_keeper
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PYTHONPATH: /app
+      DATABASE_URL: postgresql://${POSTGRES_USER:-sea}:${POSTGRES_PASSWORD:-sea}@db:5432/${POSTGRES_DB:-sea}
+      SNAPSHOT_KEEPER_DATABASE_URL: ${SNAPSHOT_KEEPER_DATABASE_URL:-}
+      SNAPSHOT_KEEPER_HEARTBEAT_FILE: /tmp/snapshot-keeper-heartbeat
+    volumes:
+      - ./api:/app
+    healthcheck:
+      test: ["CMD-SHELL", "find /tmp/snapshot-keeper-heartbeat -newermt '-30 seconds' -print -quit | grep -q ."]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  webhook-dispatcher:
+    profiles: ["integracoes"]
+    build:
+      context: .
+      dockerfile: ./api/Dockerfile
+    container_name: sea-webhook-dispatcher
+    command: python -m services.webhook_dispatcher
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    environment:
+      PYTHONPATH: /app
+      DATABASE_URL: postgresql://${POSTGRES_USER:-sea}:${POSTGRES_PASSWORD:-sea}@db:5432/${POSTGRES_DB:-sea}
+      DISPATCHER_DATABASE_URL: ${DISPATCHER_DATABASE_URL:-}
+      SEA_ENCRYPTION_KEY: ${SEA_ENCRYPTION_KEY:?Set SEA_ENCRYPTION_KEY in .env -- see .env.example}
+      SEA_PUBSUB_HMAC_KEY: ${SEA_PUBSUB_HMAC_KEY:?Set SEA_PUBSUB_HMAC_KEY in .env -- see .env.example}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env -- see .env.example}@redis:6379/0
+      DISPATCHER_HEARTBEAT_FILE: /tmp/webhook-dispatcher-heartbeat
+      DISPATCHER_ENABLED: ${DISPATCHER_ENABLED:-true}
+      DISPATCHER_HTTP_TIMEOUT_MS: ${DISPATCHER_HTTP_TIMEOUT_MS:-10000}
+      DISPATCHER_HTTP_CONNECT_TIMEOUT_MS: ${DISPATCHER_HTTP_CONNECT_TIMEOUT_MS:-5000}
+      DISPATCHER_HTTP_READ_TIMEOUT_MS: ${DISPATCHER_HTTP_READ_TIMEOUT_MS:-8000}
+      DISPATCHER_FALLBACK_POLL_MS: ${DISPATCHER_FALLBACK_POLL_MS:-2000}
+      DISPATCHER_SHUTDOWN_DRAIN_S: ${DISPATCHER_SHUTDOWN_DRAIN_S:-30}
+      DISPATCHER_MAX_CONCURRENT_POSTS: ${DISPATCHER_MAX_CONCURRENT_POSTS:-16}
+      DISPATCHER_MAX_PENDING_HARD_CAP: ${DISPATCHER_MAX_PENDING_HARD_CAP:-50000}
+      DISPATCHER_MAX_DLQ_HARD_CAP: ${DISPATCHER_MAX_DLQ_HARD_CAP:-5000}
+      SEA_ALLOW_HTTP_WEBHOOKS: ${SEA_ALLOW_HTTP_WEBHOOKS:-false}
+      SEA_ALLOW_INTERNAL_WEBHOOKS: ${SEA_ALLOW_INTERNAL_WEBHOOKS:-false}
+      FLASK_ENV: ${FLASK_ENV:-development}
+    volumes:
+      - ./api:/app
+      - ./db:/db
+    healthcheck:
+      test: ["CMD", "python", "-m", "services.webhook_dispatcher.healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  connector-publisher:
+    profiles: ["integracoes"]
+    build:
+      context: .
+      dockerfile: ./api/Dockerfile
+    container_name: sea-connector-publisher
+    command: python -m services.connector_publisher
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PYTHONPATH: /app
+      DATABASE_URL: postgresql://${POSTGRES_USER:-sea}:${POSTGRES_PASSWORD:-sea}@db:5432/${POSTGRES_DB:-sea}
+      PUBLISHER_DATABASE_URL: ${PUBLISHER_DATABASE_URL:-}
+      CONNECTOR_PUBLISHER_HEARTBEAT_FILE: /tmp/connector-publisher-heartbeat
+      CONNECTOR_PUBLISHER_ENABLED: ${CONNECTOR_PUBLISHER_ENABLED:-true}
+      CONNECTOR_PUBLISHER_FALLBACK_POLL_MS: ${CONNECTOR_PUBLISHER_FALLBACK_POLL_MS:-2000}
+      CONNECTOR_PUBLISHER_RECONCILE_INTERVAL_S: ${CONNECTOR_PUBLISHER_RECONCILE_INTERVAL_S:-60}
+      CONNECTOR_PUBLISHER_SHUTDOWN_DRAIN_S: ${CONNECTOR_PUBLISHER_SHUTDOWN_DRAIN_S:-30}
+      CONNECTOR_PUBLISHER_HTTP_CONNECT_TIMEOUT_MS: ${CONNECTOR_PUBLISHER_HTTP_CONNECT_TIMEOUT_MS:-5000}
+      CONNECTOR_PUBLISHER_HTTP_READ_TIMEOUT_MS: ${CONNECTOR_PUBLISHER_HTTP_READ_TIMEOUT_MS:-8000}
+      SEA_ALLOW_INTERNAL_WEBHOOKS: ${SEA_ALLOW_INTERNAL_WEBHOOKS:-false}
+      FLASK_ENV: ${FLASK_ENV:-development}
+    volumes:
+      - ./api:/app
+      - ./db:/db
+    healthcheck:
+      test: ["CMD", "python", "-m", "services.connector_publisher.healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  celery-worker:
+    build:
+      context: .
+      dockerfile: ./api/Dockerfile
+    container_name: sea-celery
+    command: celery -A jobs worker --loglevel=info --pool=solo
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+    environment:
+      PYTHONPATH: /app
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env -- see .env.example}@redis:6379/0
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env -- see .env.example}@redis:6379/0
+      DATABASE_URL: postgresql://${POSTGRES_USER:-sea}:${POSTGRES_PASSWORD:-sea}@db:5432/${POSTGRES_DB:-sea}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env -- see .env.example}
+      SEA_ENCRYPTION_KEY: ${SEA_ENCRYPTION_KEY:?Set SEA_ENCRYPTION_KEY in .env -- see .env.example}
+      SEA_SMTP_HOST: ${SEA_SMTP_HOST:-}
+      SEA_SMTP_PORT: ${SEA_SMTP_PORT:-587}
+      SEA_SMTP_USER: ${SEA_SMTP_USER:-}
+      SEA_SMTP_PASSWORD: ${SEA_SMTP_PASSWORD:-}
+      SEA_SMTP_FROM: ${SEA_SMTP_FROM:-sea@sea.local}
+      SEA_SMTP_SECURITY: ${SEA_SMTP_SECURITY:-starttls}
+      SEA_PUSH: ${SEA_PUSH:-}
+    volumes:
+      - ./api:/app
+      - ./db:/db
+
+  admin:
+    build: ./admin
+    container_name: sea-admin
+    ports:
+      - "${ADMIN_BIND_HOST:-127.0.0.1}:8080:8080"
+    depends_on:
+      - api
+
+volumes:
+  pgdata:

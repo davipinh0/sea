@@ -1,0 +1,36 @@
+services:
+  caddy:
+    image: caddy:2.8-alpine
+    container_name: sea-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      SEA_DOMAIN: ${SEA_DOMAIN:?Set SEA_DOMAIN in .env}
+    volumes:
+      - ./deploy/azure/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - api
+      - admin
+
+  db:
+    restart: unless-stopped
+
+  api:
+    restart: unless-stopped
+    environment:
+      TRUST_PROXY: "true"
+      CORS_ORIGINS: https://${SEA_DOMAIN}
+
+  admin:
+    restart: unless-stopped
+
+  celery-worker:
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
+  caddy_config:

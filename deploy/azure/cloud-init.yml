@@ -1,0 +1,20 @@
+#cloud-config
+package_update: true
+package_upgrade: true
+packages:
+  - ca-certificates
+  - curl
+  - unattended-upgrades
+runcmd:
+  - curl -fsSL https://get.docker.com | sh
+  - usermod -aG docker seaadmin
+  - systemctl enable --now docker
+  - fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+  - echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  - mkdir -p /opt/sea /var/backups/sea
+  - chown seaadmin:seaadmin /opt/sea /var/backups/sea
+write_files:
+  - path: /etc/cron.d/sea-backup
+    permissions: "0644"
+    content: |
+      0 3 * * * seaadmin sh /opt/sea/deploy/azure/backup.sh >> /var/backups/sea/backup.log 2>&1

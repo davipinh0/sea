@@ -1,0 +1,207 @@
+import { useEffect, useRef, useState } from 'react';
+import { api } from '../api.js';
+import { useWarehouse } from '../warehouse.jsx';
+import PageHeader from '../components/PageHeader.jsx';
+import { MaterialTag, OtTypeTag } from '../components/sea.jsx';
+import { DESTINO_LABELS, formatQuantity, isOrderMaterial, readError } from '../utils/sea.js';
+import { useLiveRefresh } from '../utils/useLiveRefresh.js';
+
+function Row({ row, destinations, onDone }) {
+  const destino = row.destino || 'ORDEM';
+  const allowed = destinations.filter((g) => (g.destino || 'ORDEM') === destino);
+  const [suggestion, setSuggestion] = useState(null);
+  const [target, setTarget] = useState('');
+  const [quantity, setQuantity] = useState(String(row.quantity));
+  const [showWhy, setShowWhy] = useState(false);
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    api.get(`/sea/armazenagem/sugestao/${row.inventory_id}`).then(async (res) => {
+      if (cancelled || !res?.ok) return;
+      const data = await res.json();
+      setSuggestion(data);
+      if (data.bin_id) setTarget(String(data.bin_id));
+    });
+    return () => { cancelled = true; };
+  }, [row.inventory_id]);
+
+  async function confirm() {
+    const q = parseInt(quantity, 10);
+    if (!Number.isInteger(q) || q <= 0 || q > row.quantity) {
+      setError(`Informe uma quantidade entre 1 e ${row.quantity}.`);
+      return;
+    }
+    if (!target) {
+      setError('Escolha o endereço de destino.');
+      return;
+    }
+    setSaving(true);
+    setError('');
+    const res = await api.post('/putaway/confirm', {
+      item_id: row.item_id,
+      from_bin_id: row.bin_id,
+      to_bin_id: parseInt(target, 10),
+      quantity: q,
+      lot_number: row.lot_number,
+    });
+    setSaving(false);
+    if (!res) return;
+    if (!res.ok) {
+      setError(await readError(res, 'Não foi possível confirmar a armazenagem.'));
+      return;
+    }
+    const data = await res.json();
+    const place = destinations.flatMap((g) => g.bins).find((b) => String(b.bin_id) === target);
+    onDone(`Armazenagem registrada: ${formatQuantity(data.quantity, row.uom, row.pack_weight_kg)} de ${data.item} em ${place ? `${place.warehouse_code} · ` : ''}${data.to_bin}.`);
+  }
+
+  return (
+    <tr>
+      <td className="mono">
+        {isOrderMaterial(row.destino)
+          ? <>{row.order_number || '-'} <OtTypeTag type={row.order_type} /></>
+          : <MaterialTag destino={row.destino} />}
+      </td>
+      <td className="mono">{row.sku}</td>
+      <td>{row.item_name}</td>
+      <td className="mono">{row.warehouse_code ? `${row.warehouse_code} · ` : ''}{row.bin_code}</td>
+      <td>
+        <input type="number" min="1" max={row.quantity} className="form-input" style={{ width: 80 }}
+          aria-label={`Quantidade de ${row.sku}`} value={quantity} onChange={(e) => setQuantity(e.target.value)} />
+        <span className="settings-note"> de {row.quantity}</span>
+      </td>
+      <td>
+        {suggestion === null && <span className="settings-note">Calculando…</span>}
+        {suggestion && suggestion.bin_code && <strong className="mono">{suggestion.warehouse_code} · {suggestion.bin_code}</strong>}
+        {suggestion && !suggestion.bin_code && <span className="form-error">Nenhum endereço disponível</span>}
+        {suggestion && suggestion.rejected.length > 0 && (
+          <div>
+            <button type="button" className="btn btn-sm" onClick={() => setShowWhy((v) => !v)}>
+              {showWhy ? 'Ocultar motivos' : 'Por que não outros?'}
+            </button>
+            {showWhy && (
+              <ul className="settings-note" style={{ margin: '6px 0 0 16px' }}>
+                {suggestion.rejected.map((r) => <li key={`${r.warehouse_code}-${r.bin_code}`}><strong>{r.warehouse_code} · {r.bin_code}</strong>: {r.reason}</li>)}
+              </ul>
+            )}
+          </div>
+        )}
+      </td>
+      <td>
+        <select className="form-select" value={target} onChange={(e) => setTarget(e.target.value)} aria-label={`Endereço de destino de ${row.sku}`}>
+          <option value="">Escolha…</option>
+          {allowed.map((g) => (
+            <optgroup key={g.warehouse_id} label={`${g.warehouse_code} - ${g.warehouse_name}`}>
+              {g.bins.map((b) => <option key={b.bin_id} value={b.bin_id}>{b.bin_code}</option>)}
+            </optgroup>
+          ))}
+        </select>
+        {destinations.length > 0 && allowed.length === 0 && (
+          <div className="form-error" style={{ marginTop: 4 }}>
+            Nenhum local de {destino === 'ORDEM' ? 'ordens' : DESTINO_LABELS[destino]} disponível para você.
+          </div>
+        )}
+        {error && <div className="form-error" style={{ marginTop: 4 }}>{error}</div>}
+      </td>
+      <td className="mono">{row.lot_number || '-'}</td>
+      <td>
+        <button type="button" className="btn btn-primary btn-sm" disabled={saving} onClick={confirm}>
+          {saving ? 'Salvando…' : 'Confirmar'}
+        </button>
+      </td>
+    </tr>
+  );
+}
+
+function groupByLocation(bins) {
+  const groups = [];
+  bins.forEach((b) => {
+    let group = groups.find((g) => g.warehouse_id === b.warehouse_id);
+    if (!group) {
+      group = { warehouse_id: b.warehouse_id, warehouse_code: b.warehouse_code, warehouse_name: b.warehouse_name, destino: b.destino, bins: [] };
+      groups.push(group);
+    }
+    group.bins.push(b);
+  });
+  return groups;
+}
+
+export default function ArmazenagemSP12() {
+  const { warehouseId } = useWarehouse();
+  const [pending, setPending] = useState([]);
+  const [destinations, setDestinations] = useState([]);
+  const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
+  const [version, setVersion] = useState(0);
+
+  const [tick, setTick] = useState(0);
+  const load = () => setTick((n) => n + 1);
+  useLiveRefresh(load);
+
+  const shown = useRef('');
+
+  useEffect(() => {
+    if (!warehouseId) return undefined;
+    let cancelled = false;
+    (async () => {
+      const [destRes, pendRes] = await Promise.all([
+        api.get('/sea/armazenagem/destinos'),
+        api.get('/sea/armazenagem/pendentes'),
+      ]);
+      if (cancelled) return;
+      if (pendRes && !pendRes.ok) {
+        const msg = await readError(pendRes, 'Não foi possível carregar os materiais pendentes.');
+        if (!cancelled) setError(msg);
+        return;
+      }
+      const rows = pendRes?.ok ? (await pendRes.json()).pending_items || [] : [];
+      rows.sort((a, b) => (b.warehouse_id === warehouseId) - (a.warehouse_id === warehouseId));
+      const dest = destRes?.ok ? (await destRes.json()).bins || [] : null;
+      if (cancelled) return;
+      setError('');
+      const signature = JSON.stringify([rows.map((r) => [r.inventory_id, r.quantity]), (dest || []).map((b) => b.bin_id)]);
+      if (signature === shown.current) return;
+      shown.current = signature;
+      setPending(rows);
+      if (dest) setDestinations(groupByLocation(dest));
+      setVersion((v) => v + 1);
+    })();
+    return () => { cancelled = true; };
+  }, [warehouseId, tick]);
+
+  function done(text) {
+    setMessage(text);
+    load();
+  }
+
+  return (
+    <div>
+      <PageHeader title="Armazenagem">
+        <button type="button" className="btn btn-sm" onClick={load}>Atualizar</button>
+      </PageHeader>
+      {message && <div className="tag tag-success" style={{ display: 'block', padding: 12, marginBottom: 12 }}>{message}</div>}
+      {error && <div className="form-error">{error}</div>}
+      {destinations.length === 0 && pending.length > 0 && (
+        <div className="form-error">Nenhum endereço de armazenagem cadastrado. Cadastre em Estoque &gt; Endereços.</div>
+      )}
+      {pending.length === 0 ? (
+        <p className="settings-note">Nenhum material aguardando armazenagem.</p>
+      ) : (
+        <div className="data-table-wrapper">
+          <table className="data-table">
+            <thead>
+              <tr><th>Ordem / indicador</th><th>Código</th><th>Descrição</th><th>Origem</th><th>Quantidade</th><th>Sugestão</th><th>Destino</th><th>OT</th><th /></tr>
+            </thead>
+            <tbody>
+              {pending.map((r) => (
+                <Row key={`${r.inventory_id}-${version}`} row={r} destinations={destinations} onDone={done} />
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}

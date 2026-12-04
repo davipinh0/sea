@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sea.example/events/backorder.opened/1.json",
+  "title": "backorder.opened v1",
+  "description": "A backorder SO has been opened. Two producers: admin_orders.py::partial_fulfill_sales_order (a -BO child spawned from a short-shipped parent; parent_so_* populated) and pos.py checkout create-without-stock (a self-standing WAITING_STOCK SO placed at the counter; it has no parent, so parent_so_* are null). Aggregate: sales_order (the backorder so_id).",
+  "type": "object",
+  "required": [
+    "backorder_so_external_id",
+    "backorder_so_number",
+    "parent_so_external_id",
+    "parent_so_number",
+    "warehouse_id",
+    "items",
+    "opened_by_user_external_id",
+    "opened_at"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "backorder_so_external_id":   { "type": "string", "format": "uuid" },
+    "backorder_so_number":        { "type": "string" },
+    "parent_so_external_id":      { "type": ["string", "null"], "format": "uuid" },
+    "parent_so_number":           { "type": ["string", "null"] },
+    "warehouse_id":               { "type": "integer", "minimum": 1 },
+    "customer_name":              { "type": ["string", "null"] },
+    "items": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["item_external_id", "sku", "qty"],
+        "additionalProperties": false,
+        "properties": {
+          "item_external_id":     { "type": "string", "format": "uuid" },
+          "sku":                  { "type": "string" },
+          "item_name":            { "type": ["string", "null"] },
+          "qty":                  { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    "opened_by_user_external_id": { "type": "string", "format": "uuid" },
+    "opened_at":                  { "type": "string", "format": "date-time" }
+  }
+}

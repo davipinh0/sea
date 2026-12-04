@@ -1,0 +1,316 @@
+from flask import Blueprint, g, jsonify, request
+from sqlalchemy import text
+
+from middleware.auth_middleware import require_auth, warehouse_scope_clause
+from middleware.db import with_db
+
+lookup_bp = Blueprint("lookup", __name__)
+
+
+@lookup_bp.route("/item/<barcode>")
+@require_auth
+@with_db
+def lookup_item(barcode):
+    barcode = barcode.strip()
+
+    item_row = g.db.execute(
+        text(
+            """
+            SELECT item_id, sku, item_name, category, weight_lbs,
+                   description, barcode_aliases
+            FROM items
+            WHERE sku = :barcode
+               OR barcode_aliases @> CAST(:barcode_json AS jsonb)
+            LIMIT 1
+            """
+        ),
+        {"barcode": barcode, "barcode_json": f'["{barcode}"]'},
+    ).fetchone()
+
+    if not item_row:
+        return jsonify({"error": "Material não encontrado"}), 404
+
+    item = {
+        "item_id": item_row.item_id,
+        "sku": item_row.sku,
+        "item_name": item_row.item_name,
+        "category": item_row.category,
+        "weight_lbs": float(item_row.weight_lbs) if item_row.weight_lbs else None,
+    }
+
+    location_rows = g.db.execute(
+        text(
+            """
+            SELECT i.bin_id, b.bin_code, b.bin_type, z.zone_name,
+                   i.quantity_on_hand, i.quantity_allocated,
+                   (i.quantity_on_hand - i.quantity_allocated) AS quantity_available,
+                   i.lot_number, i.warehouse_id
+            FROM inventory i
+            JOIN bins b ON b.bin_id = i.bin_id
+            LEFT JOIN zones z ON z.zone_id = b.zone_id
+            WHERE i.item_id = :item_id
+            """
+        ),
+        {"item_id": item_row.item_id},
+    ).fetchall()
+
+    if g.current_user.get("role") != "ADMIN":
+        allowed_wids = set(g.current_user.get("warehouse_ids") or [])
+        location_rows = [r for r in location_rows if r.warehouse_id in allowed_wids]
+
+    locations = [
+        {
+            "bin_id": r.bin_id,
+            "bin_code": r.bin_code,
+            "bin_type": r.bin_type,
+            "zone_name": r.zone_name,
+            "quantity_on_hand": r.quantity_on_hand,
+            "quantity_allocated": r.quantity_allocated,
+            "quantity_available": r.quantity_available,
+            "lot_number": r.lot_number,
+        }
+        for r in location_rows
+    ]
+
+    return jsonify({"item": item, "locations": locations})
+
+
+@lookup_bp.route("/bin/<barcode>")
+@require_auth
+@with_db
+def lookup_bin(barcode):
+    barcode = barcode.strip()
+
+    scope_clause, scope_params = warehouse_scope_clause("b.warehouse_id")
+    bin_row = g.db.execute(
+        text(
+            f"""
+            SELECT b.bin_id, b.bin_code, b.bin_barcode, b.bin_type,
+                   b.aisle, b.row_num, b.level_num, z.zone_name, b.warehouse_id
+            FROM bins b
+            LEFT JOIN zones z ON z.zone_id = b.zone_id
+            WHERE (b.bin_barcode = :barcode OR b.bin_code = :barcode)
+              {scope_clause}
+            -- mig 098: SP12 and SP13 share shelf codes (A0, B1 ...): the
+            -- location the user is in wins, then the printed barcode.
+            ORDER BY (b.warehouse_id = CAST(:prefer AS INT)) DESC NULLS LAST,
+                     (b.bin_barcode = :barcode) DESC, b.bin_id
+            LIMIT 1
+            """
+        ),
+        {"barcode": barcode, "prefer": request.args.get("warehouse_id", type=int),
+         **scope_params},
+    ).fetchone()
+
+    if not bin_row:
+        return jsonify({"error": "Endereço não encontrado"}), 404
+
+    bin_data = {
+        "bin_id": bin_row.bin_id,
+        "bin_code": bin_row.bin_code,
+        "bin_barcode": bin_row.bin_barcode,
+        "bin_type": bin_row.bin_type,
+        "zone_name": bin_row.zone_name,
+        "aisle": bin_row.aisle,
+        "row_num": bin_row.row_num,
+        "level_num": bin_row.level_num,
+    }
+
+    item_rows = g.db.execute(
+        text(
+            """
+            SELECT it.item_id, it.sku, it.item_name,
+                   inv.quantity_on_hand, inv.quantity_allocated,
+                   (inv.quantity_on_hand - inv.quantity_allocated) AS quantity_available,
+                   inv.lot_number
+            FROM inventory inv
+            JOIN items it ON it.item_id = inv.item_id
+            WHERE inv.bin_id = :bin_id
+            """
+        ),
+        {"bin_id": bin_row.bin_id},
+    ).fetchall()
+
+    items = [
+        {
+            "item_id": r.item_id,
+            "sku": r.sku,
+            "item_name": r.item_name,
+            "quantity_on_hand": r.quantity_on_hand,
+            "quantity_allocated": r.quantity_allocated,
+            "quantity_available": r.quantity_available,
+            "lot_number": r.lot_number,
+        }
+        for r in item_rows
+    ]
+
+    return jsonify({"bin": bin_data, "items": items})
+
+
+@lookup_bp.route("/so/<barcode>")
+@require_auth
+@with_db
+def lookup_so(barcode):
+    barcode = barcode.strip()
+
+    scope_clause, scope_params = warehouse_scope_clause("warehouse_id")
+    so_row = g.db.execute(
+        text(
+            f"""
+            SELECT so_id, so_number, so_barcode, customer_name, status,
+                   warehouse_id, customer_phone, customer_address, ship_address, memo
+            FROM sales_orders
+            WHERE (so_barcode = :barcode OR so_number = :barcode)
+              {scope_clause}
+            LIMIT 1
+            """
+        ),
+        {"barcode": barcode, **scope_params},
+    ).fetchone()
+
+    if not so_row:
+        return jsonify({"error": "Pedido de venda não encontrado"}), 404
+
+    lines = g.db.execute(
+        text("""
+            SELECT sol.quantity_ordered, sol.quantity_picked, sol.quantity_packed,
+                   sol.quantity_shipped, sol.status AS line_status,
+                   i.sku, i.item_name
+            FROM sales_order_lines sol
+            JOIN items i ON i.item_id = sol.item_id
+            WHERE sol.so_id = :sid
+            ORDER BY sol.line_number
+        """),
+        {"sid": so_row.so_id},
+    ).fetchall()
+
+    return jsonify({
+        "sales_order": {
+            "so_id": so_row.so_id,
+            "so_number": so_row.so_number,
+            "so_barcode": so_row.so_barcode,
+            "customer_name": so_row.customer_name,
+            "customer_phone": so_row.customer_phone,
+            "customer_address": so_row.customer_address,
+            "ship_address": so_row.ship_address,
+            "memo": so_row.memo,
+            "status": so_row.status,
+            "warehouse_id": so_row.warehouse_id,
+            "lines": [
+                {
+                    "sku": l.sku,
+                    "item_name": l.item_name,
+                    "quantity_ordered": l.quantity_ordered,
+                    "quantity_picked": l.quantity_picked,
+                    "quantity_packed": l.quantity_packed,
+                    "quantity_shipped": l.quantity_shipped,
+                }
+                for l in lines
+            ],
+        }
+    })
+
+
+@lookup_bp.route("/item/search")
+@require_auth
+@with_db
+def search_items():
+    q = request.args.get("q", "").strip()
+    if not q:
+        return jsonify([])
+
+    if g.current_user.get("role") == "ADMIN":
+        rows = g.db.execute(
+            text(
+                """
+                SELECT item_id, sku, item_name, category, weight_lbs
+                FROM items
+                WHERE sku ILIKE :q OR item_name ILIKE :q
+                LIMIT 50
+                """
+            ),
+            {"q": f"%{q}%"},
+        ).fetchall()
+    else:
+        allowed_wids = list(g.current_user.get("warehouse_ids") or [])
+        rows = g.db.execute(
+            text(
+                """
+                SELECT DISTINCT i.item_id, i.sku, i.item_name,
+                                i.category, i.weight_lbs
+                FROM items i
+                WHERE (i.sku ILIKE :q OR i.item_name ILIKE :q)
+                  AND (
+                    EXISTS (
+                        SELECT 1 FROM inventory inv
+                        WHERE inv.item_id = i.item_id
+                          AND inv.warehouse_id = ANY(:wids)
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM preferred_bins pb
+                        JOIN bins b ON b.bin_id = pb.bin_id
+                        WHERE pb.item_id = i.item_id
+                          AND b.warehouse_id = ANY(:wids)
+                    )
+                  )
+                LIMIT 50
+                """
+            ),
+            {"q": f"%{q}%", "wids": allowed_wids},
+        ).fetchall()
+
+    results = [
+        {
+            "item_id": r.item_id,
+            "sku": r.sku,
+            "item_name": r.item_name,
+            "category": r.category,
+            "weight_lbs": float(r.weight_lbs) if r.weight_lbs else None,
+        }
+        for r in rows
+    ]
+
+    return jsonify(results)
+
+
+@lookup_bp.route("/bin/search")
+@require_auth
+@with_db
+def search_bins():
+    q = request.args.get("q", "").strip()
+    if not q:
+        return jsonify([])
+
+    rows = g.db.execute(
+        text(
+            """
+            SELECT b.bin_id, b.bin_code, b.bin_barcode, b.bin_type,
+                   b.aisle, b.row_num, b.level_num, z.zone_name, b.warehouse_id
+            FROM bins b
+            LEFT JOIN zones z ON z.zone_id = b.zone_id
+            WHERE b.bin_code ILIKE :q OR b.bin_barcode ILIKE :q
+            LIMIT 50
+            """
+        ),
+        {"q": f"%{q}%"},
+    ).fetchall()
+
+    if g.current_user.get("role") != "ADMIN":
+        allowed_wids = set(g.current_user.get("warehouse_ids") or [])
+        rows = [r for r in rows if r.warehouse_id in allowed_wids]
+
+    results = [
+        {
+            "bin_id": r.bin_id,
+            "bin_code": r.bin_code,
+            "bin_barcode": r.bin_barcode,
+            "bin_type": r.bin_type,
+            "zone_name": r.zone_name,
+            "aisle": r.aisle,
+            "row_num": r.row_num,
+            "level_num": r.level_num,
+        }
+        for r in rows
+    ]
+
+    return jsonify(results)

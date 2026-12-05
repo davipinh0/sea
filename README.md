@@ -1,6 +1,6 @@
 # SEA - Sistema de Entrada e Armazenamento
 
-Sistema de recebimento, armazenamento e retirada de materiais, com áreas próprias (Sala de EPI, Ferramentaria).
+Sistema de recebimento, armazenamento e retirada de materiais.
 
 ## Partes
 
@@ -29,8 +29,6 @@ sh deploy/azure/deploy.sh <servidor>
 ssh <servidor> 'sh /opt/sea/deploy/azure/backup.sh'
 ```
 
-O deploy envia o commit atual (`HEAD`), recompila os containers e reaplica as migrações a partir da 082. Faça o backup antes de cada deploy.
-
 ## Configurações no servidor
 
 Rode no servidor, em `/opt/sea`. Os scripts pedem os dados e gravam no `.env`:
@@ -44,3 +42,5 @@ Rode no servidor, em `/opt/sea`. Os scripts pedem os dados e gravam no `.env`:
 ```sh
 sh ../build-apk-linux.sh
 ```
+
+Baseado no SentryWMS
